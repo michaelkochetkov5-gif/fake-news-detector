@@ -13,6 +13,9 @@ from nli_checker import (
     SOURCE_MESSAGES,
 )
 from datetime import datetime
+import random
+
+from ui_style import apply_style, hero, section, sidebar_group
 
 # ===== ФАКТЧЕКЕР =====
 @st.cache_resource
@@ -75,6 +78,51 @@ def lemmatize_text(text):
 
     return " ".join(lemmas)
 
+# ===== ПРИМЕРЫ ДЛЯ БОКОВОЙ ПАНЕЛИ =====
+# Сгруппированы по типу утверждения — так видно, что проверяются не только
+# «факты вообще», но и числа с географией отдельно.
+# Вердикт рядом не подписан намеренно: иначе ответ читается раньше проверки.
+EXAMPLE_GROUPS = [
+    (
+        "Числа",
+        [
+            ("1,3 млн жителей Казани",
+             "В 2024 году население Казани превысило 1,3 миллиона человек"),
+            ("Глубина Байкала 1642 м",
+             "Максимальная глубина Байкала составляет 1642 метра"),
+        ],
+    ),
+    (
+        "География",
+        [
+            ("Эйфелева башня в Берлине",
+             "Эйфелева башня находится в Берлине"),
+            ("Волга впадает в Каспий",
+             "Волга впадает в Каспийское море"),
+        ],
+    ),
+    (
+        "Утверждения",
+        [
+            ("Вода кипит при 100 °C",
+             "Вода кипит при 100 градусах Цельсия на уровне моря"),
+            ("Minecraft закроют",
+             "Minecraft закроют навсегда в 2025 году"),
+        ],
+    ),
+]
+
+ALL_EXAMPLES = [text for _, items in EXAMPLE_GROUPS for _, text in items]
+
+
+def pick_example(text):
+    """Кладёт пример в очередь проверки и в поле ввода.
+    Вызывается из on_click, т.е. до перерисовки — именно так
+    Streamlit разрешает менять значение виджета."""
+    st.session_state["example"] = text
+    st.session_state["user_text"] = text
+
+
 # ===== SESSION STATE =====
 if "history" not in st.session_state:
     st.session_state.history = []
@@ -93,14 +141,18 @@ st.set_page_config(
     layout="wide",
 )
 
-st.title(
-    "🔍 Детектор Фейковых Новостей + Фактчекинг"
+apply_style()
+
+hero(
+    "Фактчекинг",
+    "Детектор фейковых новостей",
+    "Введите новость, факт или утверждение — система сверит его "
+    "с источниками и разберёт по утверждениям.",
 )
-st.markdown("---")
 
 # ===== БОКОВАЯ ПАНЕЛЬ =====
 with st.sidebar:
-    st.header("📈 Статистика")
+    st.header("Статистика")
     stats = st.session_state.stats
 
     st.metric(
@@ -116,7 +168,7 @@ with st.sidebar:
         stats["truth_fact"],
     )
 
-    st.header("📜 История")
+    st.header("История")
 
     if st.session_state.history:
         for i, item in enumerate(
@@ -146,28 +198,34 @@ with st.sidebar:
     else:
         st.write("Пока нет проверок")
 
-    st.header("📝 Примеры")
-    st.markdown("""
-    **🔬 Наука:**  
-    - Земля круглая
+    st.header("Примеры")
+    st.caption("Нажмите — проверка запустится сразу")
 
-    **🍕 Еда:**  
-    - Сахар вызывает зависимость
+    for group_name, group_items in EXAMPLE_GROUPS:
+        sidebar_group(group_name)
+        for label, full_text in group_items:
+            st.button(
+                label,
+                key=f"ex_{label}",
+                on_click=pick_example,
+                args=(full_text,),
+                use_container_width=True,
+            )
 
-    **🤖 ИИ:**  
-    - ChatGPT заменит программистов
-
-    **🎮 Игры:**  
-    - Minecraft закроют навсегда
-    """)
+    st.button(
+        "🎲  Случайный пример",
+        key="ex_random",
+        on_click=pick_example,
+        args=(random.choice(ALL_EXAMPLES),),
+        use_container_width=True,
+    )
 
 # ===== ОСНОВНОЙ ИНТЕРФЕЙС =====
-st.write(
-    "**Введите текст для проверки:**"
-)
+section("Проверка")
 
 user_input = st.text_area(
     "Текст",
+    key="user_text",
     height=200,
     placeholder=(
         "Введите текст новости, факта "
@@ -199,6 +257,7 @@ with col3:
 if clear_button:
     for key in [
         "example",
+        "user_text",
         "fact_result",
         "original_fact_result",
         "flud_result",
