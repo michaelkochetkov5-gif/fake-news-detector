@@ -673,6 +673,8 @@ def extract_numbers(text):
 # P13: единицы измерения, которые имеют смысл приклеить к числу
 # ("150 минут" лучше, чем просто "150").
 UNIT_WORDS = {
+    "гектар", "клетка", "градус", "килограмм", "грамм", "тонна", "литр",
+    "сантиметр", "миллиметр", "километр", "мегаватт", "киловатт", "ватт",
     "процент", "процента", "процентов", "минута", "минут", "минуты",
     "час", "часа", "часов", "день", "дня", "дней", "неделя", "недели",
     "недель", "месяц", "месяца", "месяцев", "год", "года", "лет",
@@ -1325,6 +1327,41 @@ def get_direction(text):
     return None
 
 
+# FIX-ANCHOR: географический "якорь" утверждения. Если предложение называет другой город
+# того же типа, что и в утверждении, и при этом не называет город утверждения,
+# предложение не может подтверждать и не может быть числовым противоречием.
+CITY_LEMMAS = {
+    "москва", "питербург", "питер", "санктпетербург", "санктпетербурга",
+    "париж", "лондон", "ньюйорк", "ньюйорка", "берлин", "венеция", "рим",
+    "токио", "сеул", "дубай", "истанбул", "стамбул", "каир", "мадрит",
+    "амстердам", "брюссель", "вена", "вильнюс", "киев", "минск", "тбилиси",
+    "баку", "астана", "алматы", "ташкент", "краснодар", "новосибирск",
+    "самара", "калуга", "нижнийновгород", "екатеринбург", "сочи", "ангарск", "ленинград", "калининград",
+}
+
+
+def city_mismatch(claim, sentence, weights):
+    """FIX-ANCHOR: True, если предложение говорит о другом городе, чем утверждение."""
+    claim_l = set(lemma_tokens(claim))
+    sent_l = set(lemma_tokens(sentence))
+    claim_cities = [c for c in CITY_LEMMAS if c in claim_l]
+    sent_cities = [c for c in CITY_LEMMAS if c in sent_l]
+    if not claim_cities or not sent_cities:
+        return False
+    common = set(claim_cities) & set(sent_cities)
+    if common:
+        return False
+    # FIX-ANCHOR-v2: якорь только если город значимый в своём тексте (вес >= 3.0)
+    city_w = {}
+    for l, w in weights.items():
+        if l in CITY_LEMMAS:
+            city_w[l] = max(city_w.get(l, 0.0), w)
+    claim_anchor = any(city_w.get(c, 0.0) >= 3.0 for c in claim_cities)
+    # для предложения вес города берём из его собственных терминов
+    sent_terms = dict(claim_key_terms(sentence))
+    sent_anchor = any(sent_terms.get(c, 0.0) >= 3.0 for c in sent_cities)
+    return claim_anchor and sent_anchor
+
 def check_numeric_relation(claim, sentence):
     """
     Противоречие по числам: общее число есть, но направление
@@ -1349,6 +1386,60 @@ def check_numeric_relation(claim, sentence):
         return "противоречит"
 
     return "подтверждает"
+
+
+def _num_unit_pairs(text):
+    """Пары (число, единица) для сравнения значений: «3000 метров» -> ("3000", "метр")."""
+    tokens = TOKEN_RE.findall(text)
+    pairs = []
+    for pos, token in enumerate(tokens):
+        if not NUMBER_RE.match(token):
+            continue
+        number = token.replace(",", ".")
+        if len(number.split(".")[0]) == 4 and "." not in number:
+            continue  # год, а не количество
+        if pos + 1 >= len(tokens):
+            continue
+        following = tokens[pos + 1]
+        if NUMBER_RE.match(following):
+            continue
+        unit = _lemma(following)
+        if unit in UNIT_WORDS:
+            pairs.append((number, unit))
+    return pairs
+
+
+def check_numeric_value_conflict(claim, sentence):
+    """Ложное число: в утверждении и предложении одна единица, но разные значения.
+
+    «Эверест имеет высоту 3000 метров» против «высота Эвереста 8849 метров» —
+    противоречие по значению. Направление (рост/снижение) здесь ни при чём,
+    поэтому check_numeric_relation этого не ловит.
+    """
+    claim_pairs = _num_unit_pairs(claim)
+    sentence_pairs = _num_unit_pairs(sentence)
+    if not claim_pairs or not sentence_pairs:
+        return None
+
+    # Если число утверждения вообще есть в предложении (пусть и с другой единицей),
+    # это не спор о значении: «На 64-клеточной доске ... 32 клетки».
+    claim_values = {float(number) for number, _unit in claim_pairs}
+    sentence_values_all = {
+        float(t.replace(",", ".")) for t in TOKEN_RE.findall(sentence) if NUMBER_RE.match(t)
+    }
+    if claim_values & sentence_values_all:
+        return None
+
+    values_by_unit = {}
+    for number, unit in sentence_pairs:
+        values_by_unit.setdefault(unit, set()).add(float(number))
+
+    for number, unit in claim_pairs:
+        sentence_values = values_by_unit.get(unit)
+        if sentence_values and float(number) not in sentence_values:
+            return "противоречит"
+
+    return None
 
 
 def check_year_conflict(claim, sentence):
@@ -1918,6 +2009,111 @@ def split_source_clauses(text):
     return clauses
 
 
+
+# ── FIX-ANCHOR-V3 ────────────────────────────────────────────────────────────
+# Подтверждение требует, чтобы в предложении присутствовала РАЗЛИЧАЮЩАЯ часть
+# утверждения: имена собственные. Иначе «Эйфелева башня построена в Лондоне»
+# подтверждается статьёй про Париж — совпадение лексики без общего объекта.
+# Сравнение по стему: «Берлин» и «Берлинская» — одно и то же.
+_ANCHOR_STEM_LEN = 5
+
+
+def _stem(word):
+    return word[: _ANCHOR_STEM_LEN].lower()
+
+
+def _stem_set(text):
+    out = set()
+    for token in re.findall(r"[A-Za-zА-Яа-яЁё\-]+", text):
+        for part in token.split("-"):
+            if len(part) >= 3:
+                out.add(_stem(part))
+    return out
+
+
+def claim_anchor_stems(claim):
+    """Стемы имён собственных из утверждения (кроме первого слова фразы)."""
+    words = re.findall(r"[A-Za-zА-Яа-яЁё][A-Za-zА-Яа-яЁё\-]*", claim)
+    anchors = set()
+    for pos, word in enumerate(words):
+        if pos == 0:
+            continue                      # первое слово — заглавная от начала фразы
+        if not word[0].isupper():
+            continue
+        if word.lower() in STOP_WORDS:
+            continue
+        for part in word.split("-"):
+            if len(part) >= 3:
+                anchors.add(_stem(part))
+    return anchors
+
+
+@lru_cache(maxsize=4096)
+def claim_head_nouns(claim):
+    """FIX-HEAD: главное (первое) содержательное существительное утверждения.
+
+    Подмена подлежащего («стадион» -> «завод», «школа» -> «больница») сохраняет
+    почти всё лексическое пересечение, поэтому покрытие остаётся высоким и
+    предложение ошибочно считается подтверждением. Требуем, чтобы подлежащее
+    утверждения присутствовало в подтверждающем предложении.
+    """
+    for token in re.findall(r"[\u0410-\u042f\u0430-\u044f\u0401\u0451\-]+", claim):
+        if len(token) < 4 or token.lower() in STOP_WORDS:
+            continue
+        try:
+            parsed = _MORPH.parse(token)[0]
+        except Exception:
+            continue
+        if parsed.tag.POS != "NOUN":
+            continue
+        return {_stem(parsed.normal_form)}
+    return set()
+
+
+_NEG_PARTICLES = ("не", "ни")
+_NEG_SKIP_PAIRS = ("не только", "не менее", "не более", "не позднее", "не ранее", "не хуже", "не лучше")
+
+
+@lru_cache(maxsize=4096)
+def claim_negated_lemmas(claim):
+    """FIX-NEG: леммы предикатов, стоящих в утверждении под отрицанием.
+
+    «Сахар НЕ растворяется в воде» подтверждалось фразой «в нём растворяется
+    сахар и соль, и добавляется вода»: покрытие высокое, а полярность
+    противоположная. Возвращаем леммы, которые надо проверить на отрицание.
+    """
+    low = claim.lower()
+    for pair in _NEG_SKIP_PAIRS:
+        low = low.replace(pair, " ")
+    words = re.findall(r"[\u0410-\u042f\u0430-\u044f\u0401\u0451\-]+", low)
+    lemmas = set()
+    for i, word in enumerate(words):
+        if word not in _NEG_PARTICLES or i + 1 >= len(words):
+            continue
+        try:
+            parsed = _MORPH.parse(words[i + 1])[0]
+        except Exception:
+            continue
+        if parsed.tag.POS in ("VERB", "INFN", "PRTF", "PRTS"):
+            lemmas.add(parsed.normal_form)
+    return lemmas
+
+
+_INFLOW_RE = re.compile(
+    r"(?:впада\w*|впадает)\s+в\s+([\u0410-\u042f\u0410-\u042f\u0430-\u044f\u0451\-]{4,})\s+"
+    r"(море|океан|озеро|водохранилище|залив)",
+    re.IGNORECASE,
+)
+
+
+def inflow_target(text):
+    """FIX-GEO: водоём, в который что-то впадает («впадает в Каспийское море»)."""
+    match = _INFLOW_RE.search(text)
+    if not match:
+        return None
+    return _stem(match.group(1))
+
+
 def find_best_sentences(claim, text, max_sentences=3):
     """
     Ищет предложения источника, релевантные утверждению.
@@ -1957,6 +2153,16 @@ def find_best_sentences(claim, text, max_sentences=3):
     source_title = text.split(". ", 1)[0] if text else ""
     title_years = extract_years(source_title)
 
+    # FIX-YEAR-SRC: конфликт годов считаем и на уровне источника целиком.
+    # В утверждении 1971, во всей статье про Гагарина только 1961 -> источник
+    # противоречит, даже если конкретное подтверждающее предложение года не имеет.
+    anchor_stems = claim_anchor_stems(claim)
+    source_stems = _stem_set(text)
+    source_years = extract_years(text)
+    source_year_conflict = bool(
+        claim_years and source_years and not (claim_years & source_years)
+    )
+
     matches = []
 
     for sentence in sentences:
@@ -1984,6 +2190,10 @@ def find_best_sentences(claim, text, max_sentences=3):
             continue
 
         numeric_check = check_numeric_relation(claim, sentence_clean)
+        # FIX-NUMVAL v8: проверка значения числа при совпавшей единице, но только
+        # для предложений, действительно относящихся к тому же объекту.
+        if numeric_check is None and matched_count >= 3 and coverage >= 0.30:
+            numeric_check = check_numeric_value_conflict(claim, sentence_clean)
         # v8: если в предложении нет своего года, берём год из заголовка
         # источника ("Чемпионат мира по футболу 2030"). Иначе фраза
         # "три матча пройдут в Аргентине" из статьи о ЧМ-2030
@@ -2029,6 +2239,66 @@ def find_best_sentences(claim, text, max_sentences=3):
         slots_ok, slot_reason = slots_satisfied(claim, sentence_clean)
         block_confirm = geo_mismatch or year_mismatch or not slots_ok
 
+        # FIX-ANCHOR-V3: подтверждающий источник обязан упоминать различающие
+        # имена собственные утверждения. Если «Лондон» в статье про Париж не
+        # встречается НИГДЕ, статья не об этом объекте -> подтверждать нельзя.
+        missing_anchor = [a for a in anchor_stems if a not in source_stems]
+        if missing_anchor:
+            block_confirm = True
+
+        # FIX-ANCHOR-V4: даже если имя есть в статье, подтверждающее предложение
+        # должно его содержать. Иначе «построена в Лондоне» подтверждается фразой
+        # «построена к выставке 1889 года» из обзорной статьи, где Лондон
+        # упомянут в другом абзаце.
+        sent_stems = _stem_set(sentence_clean)
+        if anchor_stems and not (anchor_stems & sent_stems):
+            block_confirm = True
+
+        # FIX-LOC v7: место из утверждения («в Нью-Йорке») обязано быть в предложении-подтверждении.
+        if _locative_anchors(claim) - sent_stems:
+            block_confirm = True
+
+        # FIX-GEO: тот же предикат «впадает в», но другой водоём — это противоречие.
+        claim_inflow = inflow_target(claim)
+        if claim_inflow and claim_inflow != inflow_target(sentence_clean) and matched_count >= 3:
+            if inflow_target(sentence_clean):
+                numeric_check = "противоречит"
+
+        # FIX-NEG: отрицание в утверждении не подтверждается фразой без отрицания.
+        for neg_lemma in claim_negated_lemmas(claim):
+            if neg_lemma in sentence_lemmas and not re.search(r"\b(?:не|ни)\b", sentence_lower):
+                block_confirm = True
+
+        # FIX-HEAD: подмена подлежащего не даёт подтверждения при почти полном совпадении.
+        if (claim_head_nouns(claim) - sent_stems) and coverage >= 0.75:
+            block_confirm = True
+
+        # FIX-NUM: числовое противоречие засчитывается только если предложение
+        # действительно о том же объекте (>=3 терминов и coverage >= 0.30).
+        # Иначе предложение с общим числом ("... на 15 процентов ...") даёт ложный ФЕЙК.
+        # FIX-NUM v2: числовое противоречие засчитывается только если предложение
+        # связано с утверждением не числом: >=2 нечисловых термина и coverage >= 0.30
+        # (по нечисловым терминам). Иначе "15% в другом контексте" даёт ложный ФЕЙК.
+        nonnum_matched = [m for m in matched if not m.isdigit()]
+        nonnum_cov = sum(weights[m] for m in nonnum_matched) / (
+            sum(w for l, w in weights.items() if not l.isdigit()) or 1.0
+        )
+        # FIX-NUM v3: гейт по «тому же объекту» — это наличие всех якорей, а не
+        # доля нечисловых терминов. Снятие противоречия НЕ разрешает подтверждение
+        # (блокировку снимает не этот флаг, а block_confirm).
+        if numeric_check == "противоречит" and missing_anchor:
+            numeric_check = None
+
+        # FIX-ANCHOR: другой город того же типа -> предложение не подтверждает
+        # и не опровергает (оно о другом объекте).
+        anchor_mismatch = city_mismatch(claim, sentence_clean, weights)
+
+        # FIX-YEAR-SRC v2: расхождение годов на уровне источника — это НЕ
+        # доказательство ложности (в статье год мог просто не упоминаться).
+        # Поэтому такой источник не опровергает, а лишь теряет право подтверждать.
+        if source_year_conflict and not missing_anchor and matched_count >= 2 and coverage >= 0.30:
+            block_confirm = True
+
         if numeric_check == "противоречит":
             status = "противоречит"
         elif country_check == "противоречит":
@@ -2037,9 +2307,9 @@ def find_best_sentences(claim, text, max_sentences=3):
             status = "противоречит"
         elif block_confirm:
             status = "связан с темой утверждения"
-        elif numeric_check == "подтверждает":
+        elif numeric_check == "подтверждает" and len(nonnum_matched) >= 2:
             status = "подтверждает"
-        elif coverage >= CONFIRM_THRESHOLD and matched_count >= 3:
+        elif coverage >= CONFIRM_THRESHOLD and matched_count >= 3 and not anchor_mismatch:
             status = "подтверждает"
         elif coverage >= PARTIAL_THRESHOLD and matched_count >= 2:
             status = "косвенно подтверждает"
@@ -2096,6 +2366,7 @@ def estimate_support(claim, sources):
     evidence = []
     positive = 0.0
     negative = 0.0
+    seen_sources = set()
 
     for source in sources:
         text = (
@@ -2125,13 +2396,19 @@ def estimate_support(claim, sources):
             "score": score
         })
 
-        for match in sentence_matches:
-            if match["status"] == "подтверждает":
-                positive += 1.0
-            elif match["status"] == "косвенно подтверждает":
-                positive += 0.5
-            elif match["status"] == "противоречит":
-                negative += 1.0
+        # FIX-DEDUP: каждый источник считается один раз, какой бы ни был лучший статус.
+        src_key = source.get("url") or source.get("source") or text[:80]
+        if src_key in seen_sources:
+            continue
+        seen_sources.add(src_key)
+
+        statuses = [m["status"] for m in sentence_matches]
+        if "подтверждает" in statuses:
+            positive += 1.0
+        elif "косвенно подтверждает" in statuses:
+            positive += 0.5
+        elif "противоречит" in statuses:
+            negative += 1.0
 
     denom = max(len(select_terms(key_terms)), 1)
     support_score = max(0.0, min((positive - negative) / denom, 1.0))
@@ -2146,6 +2423,25 @@ def estimate_support(claim, sources):
 # ─────────────────────────────────────────────────────────────────────────────
 # ФАКТЧЕКЕР
 # ─────────────────────────────────────────────────────────────────────────────
+
+_LOCATIVE_PREPS = {"в", "во", "на"}
+
+
+def _locative_anchors(text):
+    """Стемы имён собственных, стоящих после предлога места («в Нью-Йорке»)."""
+    tokens = re.findall(r"[A-Za-zА-Яа-яЁё][A-Za-zА-Яа-яЁё\-]*", text)
+    out = set()
+    for pos, token in enumerate(tokens):
+        if pos == 0 or not token[0].isupper():
+            continue
+        if tokens[pos - 1].lower() not in _LOCATIVE_PREPS:
+            continue
+        for part in token.split("-"):
+            if len(part) >= 3:
+                out.add(_stem(part))
+    return out
+
+
 
 class FactChecker:
     def check_fact(self, text):
