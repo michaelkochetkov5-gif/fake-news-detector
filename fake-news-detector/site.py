@@ -15,8 +15,6 @@ from nli_checker import (
 from datetime import datetime
 import random
 
-from ui_style import apply_style, hero, section, sidebar_group
-
 # ===== ФАКТЧЕКЕР =====
 @st.cache_resource
 def load_fact_checker():
@@ -141,13 +139,10 @@ st.set_page_config(
     layout="wide",
 )
 
-apply_style()
-
-hero(
-    "Фактчекинг",
-    "Детектор фейковых новостей",
+st.title("🔍 Детектор фейковых новостей")
+st.caption(
     "Введите новость, факт или утверждение — система сверит его "
-    "с источниками и разберёт по утверждениям.",
+    "с источниками и разберёт по утверждениям."
 )
 
 # ===== БОКОВАЯ ПАНЕЛЬ =====
@@ -202,7 +197,7 @@ with st.sidebar:
     st.caption("Нажмите — проверка запустится сразу")
 
     for group_name, group_items in EXAMPLE_GROUPS:
-        sidebar_group(group_name)
+        st.markdown(f"**{group_name}**")
         for label, full_text in group_items:
             st.button(
                 label,
@@ -221,7 +216,7 @@ with st.sidebar:
     )
 
 # ===== ОСНОВНОЙ ИНТЕРФЕЙС =====
-section("Проверка")
+st.subheader("Проверка")
 
 user_input = st.text_area(
     "Текст",
@@ -471,19 +466,23 @@ if check_button or pending_example:
                 "ДЛЯ НАДЁЖНОГО ВЕРДИКТА**"
             )
 
-        st.write(
-            f"**Причина:** "
-            f"{fact_result['reason']}"
-        )
+        reason = (fact_result.get("reason") or "").strip()
 
-        st.caption(
+        st.write(f"**Причина:** {reason}")
+
+        # Пояснение источника вердикта дублировало «Причину» слово в слово
+        # (decision_source="uncertain"), поэтому показываем его только если
+        # текст действительно отличается.
+        source_note = (
             SOURCE_MESSAGES.get(
-                fact_result.get(
-                    "decision_source"
-                ),
+                fact_result.get("decision_source"),
                 "",
             )
-        )
+            or ""
+        ).strip()
+
+        if source_note and source_note != reason:
+            st.caption(f"Источник вердикта: {source_note}")
 
         # ===== FLUD =====
         if flud_result is not None:
