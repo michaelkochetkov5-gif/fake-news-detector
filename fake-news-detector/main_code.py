@@ -856,7 +856,39 @@ def make_search_queries(claim):
     lemmas = get_base_words(claim)
     query2 = " ".join(lemmas[:5])
 
+    # FIX-Q: сущностный запрос без дублей и глаголов. Раньше запрос выглядел как
+    # «1642 метра максимальная составляет глубина байкала метра» — с повтором
+    # «метра/метр» и служебным глаголом, и выдача размывалась обзорными статьями.
+    # Служебные леммы и модальные глаголы в поисковый запрос не идут.
+    stop_lemmas = {
+        "быть", "мочь", "иметь", "стать", "становиться", "являться",
+        "который", "этот", "весь", "свой", "такой", "когда", "если",
+        "чтобы", "кроме", "также", "очень", "более", "менее",
+    }
+
+    entity_query = ""
+    weighted = select_terms(claim_key_terms(claim))
+    picked = []
+
+    for lemma, _weight in weighted:
+        if not lemma:
+            continue
+        if not lemma.isdigit():
+            if len(lemma) < 3 or lemma in stop_lemmas:
+                continue
+            if lemma.endswith(("ть", "ться", "ется", "ится")):
+                continue
+        if lemma not in picked:
+            picked.append(lemma)
+        if len(picked) == 4:
+            break
+
+    entity_query = " ".join(picked)
+
     queries = []
+
+    if entity_query and len(entity_query.split()) >= 2:
+        queries.append(entity_query)
 
     if query1 and len(query1.split()) >= 2:
         queries.append(query1)
@@ -913,7 +945,7 @@ def get_page_text(url, max_length=12000):
         return ""
 
 
-def search_duckduckgo(claim, max_results=6):
+def search_duckduckgo(claim, max_results=12):
     cache_key = "ddg_" + get_cache_key(claim)
 
     cached = _cache_get(search_cache, cache_key)
@@ -934,7 +966,7 @@ def search_duckduckgo(claim, max_results=6):
                         query,
                         region="ru-ru",
                         safesearch="moderate",
-                        max_results=4
+                        max_results=8
                     )
 
                     before = len(results)
@@ -1200,6 +1232,27 @@ RSS_FEEDS = [
 ]
 
 
+# FIX-FEED: сами RSS-ленты кэшируются на 10 минут. Раньше каждый claim заново
+# скачивал все ленты (4-5 секунд), а окно в 25 записей пропускало релевантные
+# материалы ниже по ленте.
+FEED_TTL = 600
+_feed_cache = {}
+
+
+def _feed_entries(url):
+    now = time.time()
+    hit = _feed_cache.get(url)
+    if hit and now - hit[0] < FEED_TTL:
+        return hit[1]
+    try:
+        parsed = feedparser.parse(url)
+        entries = list(parsed.entries)
+    except Exception:
+        entries = []
+    _feed_cache[url] = (now, entries)
+    return entries
+
+
 def get_relevant_articles(claim, max_articles=3):
     cache_key = "news_" + get_cache_key(claim)
     current_time = time.time()
@@ -1218,9 +1271,9 @@ def get_relevant_articles(claim, max_articles=3):
 
     for feed in RSS_FEEDS:
         try:
-            parsed_feed = feedparser.parse(feed["url"])
+            entries = _feed_entries(feed["url"])
 
-            for entry in parsed_feed.entries[:25]:
+            for entry in entries[:60]:
                 title = clean_text(entry.get("title", ""))
                 summary = clean_text(entry.get("summary", ""))
 
@@ -1232,7 +1285,7 @@ def get_relevant_articles(claim, max_articles=3):
                 )
                 coverage = matched / total_weight
 
-                if coverage >= 0.30 and sum(
+                if coverage >= 0.20 and sum(
                     1 for lem in key_terms if lem in lemmas
                 ) >= 2:
                     articles.append({
@@ -1276,7 +1329,9 @@ def normalize_number(text):
     numbers = re.findall(r"\d+(?:\.\d+)?", text)
 
     # P6-narrow: год не является "общим числом" для проверки направления.
-    return [n for n in numbers if not (len(n.split(".")[0]) == 4 and n.isdigit())]
+    # FIX-NUM4: отбрасываем только настоящие годы (1900..2100), а не любое
+    # 4-значное число — иначе «1642 метра» выпадало из сравнения значений.
+    return [n for n in numbers if not _looks_like_year(n)]
 
 
 # P6-topic-v2: добавлены глагольные формы прошедшего времени. Раньше
@@ -1356,10 +1411,12 @@ def city_mismatch(claim, sentence, weights):
     for l, w in weights.items():
         if l in CITY_LEMMAS:
             city_w[l] = max(city_w.get(l, 0.0), w)
-    claim_anchor = any(city_w.get(c, 0.0) >= 3.0 for c in claim_cities)
+    # FIX-CITY: у имён собственных вес 2.0, поэтому порог 3.0 не срабатывал
+    # никогда, и «в Берлине» против «в Париже» не считалось расхождением.
+    claim_anchor = any(city_w.get(c, 0.0) >= 2.0 for c in claim_cities)
     # для предложения вес города берём из его собственных терминов
     sent_terms = dict(claim_key_terms(sentence))
-    sent_anchor = any(sent_terms.get(c, 0.0) >= 3.0 for c in sent_cities)
+    sent_anchor = any(sent_terms.get(c, 0.0) >= 2.0 for c in sent_cities)
     return claim_anchor and sent_anchor
 
 def check_numeric_relation(claim, sentence):
@@ -1388,6 +1445,17 @@ def check_numeric_relation(claim, sentence):
     return "подтверждает"
 
 
+def _looks_like_year(number):
+    """True только для правдоподобного года: 4 цифры в диапазоне 1900..2100.
+
+    Раньше «годом» считалось любое 4-значное целое, из-за чего количественные
+    значения (1642 м, 8849 м, 1000 м) молча выпадали из числовых проверок.
+    """
+    if not (number.isdigit() and len(number) == 4):
+        return False
+    return 1900 <= int(number) <= 2100
+
+
 def _num_unit_pairs(text):
     """Пары (число, единица) для сравнения значений: «3000 метров» -> ("3000", "метр")."""
     tokens = TOKEN_RE.findall(text)
@@ -1396,16 +1464,21 @@ def _num_unit_pairs(text):
         if not NUMBER_RE.match(token):
             continue
         number = token.replace(",", ".")
-        if len(number.split(".")[0]) == 4 and "." not in number:
-            continue  # год, а не количество
         if pos + 1 >= len(tokens):
             continue
         following = tokens[pos + 1]
         if NUMBER_RE.match(following):
             continue
         unit = _lemma(following)
-        if unit in UNIT_WORDS:
-            pairs.append((number, unit))
+        if unit not in UNIT_WORDS:
+            continue
+        # FIX-NUM4: год — это 4 цифры БЕЗ единицы измерения. Раньше отбрасывалось
+        # любое 4-значное целое, поэтому «1642 метра», «8849 метров», «3000 метров»
+        # не попадали в числовую проверку вообще, и противоречие по глубине,
+        # высоте, площади или населению не находилось.
+        if "." not in number and _looks_like_year(number):
+            continue
+        pairs.append((number, unit))
     return pairs
 
 
@@ -2006,7 +2079,18 @@ def split_source_clauses(text):
             if part:
                 clauses.append(part)
 
-    return clauses
+    # FIX-DASH: тире перед значением («Байкал — 1642 метра») не должно разрывать
+    # факт на две части. Иначе число остаётся в оторванном обрывке «1642 метра»,
+    # числовая проверка его не видит, а покрытие терминов падает вдвое.
+    merged = []
+
+    for part in clauses:
+        if merged and re.match(r"^\d", part):
+            merged[-1] = merged[-1].rstrip(" —–-") + " — " + part
+        else:
+            merged.append(part)
+
+    return merged
 
 
 
@@ -2258,6 +2342,24 @@ def find_best_sentences(claim, text, max_sentences=3):
         if _locative_anchors(claim) - sent_stems:
             block_confirm = True
 
+        # FIX-GEO-v2: другой город при том же подлежащем — это противоречие, а не
+        # «связано с темой». Раньше «Эйфелева башня в Берлине» против «... в Париже»
+        # блокировало подтверждение, но обратного вывода не делало, и вердикт
+        # оставался НЕИЗВЕСТНО вместо ФЕЙК.
+        # Берём только известные города (city_mismatch). Общий разбор локативов
+        # слишком грубый: «Волга берёт начало в Тверской области» — не опровержение
+        # утверждения «Волга впадает в Каспийское море».
+        # FIX-CITY-v2: для известных городов из CITY_LEMMAS одного совпадения
+        # и наличия башни/объекта в предложении достаточно для вывода о противоречии.
+        # «Париж (Разговорчики с Эйфелевой башней)» — башня есть, город не тот.
+        geo_contradiction = bool(
+            city_mismatch(claim, sentence_clean, weights)
+            and (
+                matched_count >= 2
+                or (matched_count >= 1 and coverage >= 0.3)
+            )
+        )
+
         # FIX-GEO: тот же предикат «впадает в», но другой водоём — это противоречие.
         claim_inflow = inflow_target(claim)
         if claim_inflow and claim_inflow != inflow_target(sentence_clean) and matched_count >= 3:
@@ -2286,8 +2388,42 @@ def find_best_sentences(claim, text, max_sentences=3):
         # FIX-NUM v3: гейт по «тому же объекту» — это наличие всех якорей, а не
         # доля нечисловых терминов. Снятие противоречия НЕ разрешает подтверждение
         # (блокировку снимает не этот флаг, а block_confirm).
-        if numeric_check == "противоречит" and missing_anchor:
+        # FIX-NUMCONF: подтверждение обязано содержать то же число с той же
+        # единицей, если в утверждении есть числа с единицами. Иначе «глубина
+        # Байкала 100 метров» подтверждается статьёй со значением 1642 метра:
+        # общие слова совпадают, число утверждения нигде не проверяется.
+        claim_num_pairs = _num_unit_pairs(claim)
+
+        if claim_num_pairs:
+            sent_by_unit = {}
+
+            for number, unit in _num_unit_pairs(sentence_clean):
+                sent_by_unit.setdefault(unit, set()).add(float(number))
+
+            numeric_confirm_ok = any(
+                float(number) in sent_by_unit.get(unit, set())
+                for number, unit in claim_num_pairs
+            )
+
+            if not numeric_confirm_ok:
+                block_confirm = True
+
+        # FIX-SUBJ: числовое противоречие засчитывается, только если предложение
+        # говорит о ТОМ ЖЕ объекте: имя из утверждения присутствует в самом
+        # предложении, а не просто где-то в статье, и покрытие терминов высокое.
+        # Иначе «Телецкое озеро — 323 м» опровергает «глубину Байкала 1642 м»,
+        # а «кроме Байкала, есть озёра глубже 1000 м» — саму глубину Байкала.
+        if numeric_check == "противоречит" and (
+            missing_anchor
+            or (anchor_stems and not (anchor_stems & sent_stems))
+            or coverage < 0.60
+        ):
             numeric_check = None
+
+        # FIX-GEO-v2: расхождение места не отменяется отсутствием якоря — наоборот,
+        # другой город в предложении и есть причина считать факт опровергнутым.
+        if geo_contradiction:
+            numeric_check = "противоречит"
 
         # FIX-ANCHOR: другой город того же типа -> предложение не подтверждает
         # и не опровергает (оно о другом объекте).
