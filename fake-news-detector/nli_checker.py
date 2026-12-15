@@ -32,7 +32,7 @@ NLI_MODEL_NAME = "cross-encoder/nli-deberta-v3-base"
 
 # Версия логики входит в ключ кэша сайта: после изменения правил старые
 # сохранённые вердикты не должны переиспользоваться.
-LOGIC_VERSION = "v10-object-binding"
+LOGIC_VERSION = "v15-num-geo"
 
 MIN_CONFIDENCE = 0.50
 FACT_MIN_CONFIDENCE = 0.60
