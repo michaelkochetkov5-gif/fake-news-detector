@@ -32,7 +32,7 @@ NLI_MODEL_NAME = "cross-encoder/nli-deberta-v3-base"
 
 # Версия логики входит в ключ кэша сайта: после изменения правил старые
 # сохранённые вердикты не должны переиспользоваться.
-LOGIC_VERSION = "v15-num-geo"
+LOGIC_VERSION = "v16-markup-entity"
 
 MIN_CONFIDENCE = 0.50
 FACT_MIN_CONFIDENCE = 0.60
@@ -185,6 +185,36 @@ FUNCTION_LEMMAS = {
 }
 
 
+MARKUP_RE = re.compile(r"\*{2,}|_{2,}|`+")
+CYRILLIC_RE = re.compile(r"[\u0430-\u044f\u0451]")
+
+
+def _strip_markup(text: str) -> str:
+    """Снимает markdown-разметку подсветки («**слово**») и лишние пробелы.
+
+    Цитаты приходят из интерфейса уже подсвеченными, и звёздочки уходили
+    в NLI-модель вместе с текстом предпосылки.
+    """
+    if not text:
+        return ""
+    cleaned = MARKUP_RE.sub("", text)
+    return re.sub(r"\s+", " ", cleaned).strip()
+
+
+def _is_unknown_word(word: str) -> bool:
+    """Слово, которого нет в словаре pymorphy (тег UNKN): фамилия, топоним.
+
+    «Хун», «Ын» словарь не знает вовсе, поэтому проверка _is_proper их
+    пропускала, и имя из утверждения не участвовало в проверке entity_ok.
+    """
+    if not MORPH_AVAILABLE or not word:
+        return False
+    try:
+        return _MORPH.parse(word.lower())[0].tag.POS is None
+    except Exception:
+        return False
+
+
 def _entity_lemmas(text: str) -> set:
     """Имена собственные: слова с заглавной буквы без служебных.
 
@@ -201,7 +231,13 @@ def _entity_lemmas(text: str) -> set:
             continue
         if lemma in CAPITAL_STOP or lemma in FUNCTION_LEMMAS:
             continue
-        if MORPH_AVAILABLE and not _is_proper(word):
+        if not CYRILLIC_RE.search(word.lower()):
+            # Латинские аббревиатуры (MIT, NASA) — это обычно контекст,
+            # а не тот объект, о котором говорит утверждение.
+            continue
+        if MORPH_AVAILABLE and not (
+            _is_proper(word) or _is_unknown_word(word)
+        ):
             # Заглавная буква в первом слове — это начало предложения,
             # а не имя: "Столицей Канады", "Вода состоит".
             continue
@@ -665,7 +701,7 @@ class NLIChecker:
             ]
 
             for text in candidates:
-                text = text.strip()
+                text = _strip_markup(text)
                 if len(text) < 10:
                     continue
                 if self._shared_terms(claim, text) < needed:
@@ -678,11 +714,49 @@ class NLIChecker:
                     # Цитата без имени из утверждения не может подтверждать
                     # ("Нил" подменяется "Ди"), но может противоречить.
                     entity_ok = bool(entities & present)
+                # Цитаты часто начинаются с местоимений («он», «она»), и модель не
+                # понимает, о ком речь. Подставляем название источника только в текст
+                # для модели: покрытие терминов и проверка сущностей считаются
+                # по самой цитате, иначе заголовок завышал бы совпадение слов.
+                title = _strip_markup(str(detail.get("fact", "")))
+                prompt = text
+                if title and title.lower() not in text.lower():
+                    prompt = f"{title}. {text}"
                 premises.append(
-                    {"text": text, "source": source_key, "entity_ok": entity_ok}
+                    {
+                        "text": text,
+                        "prompt": prompt,
+                        "source": source_key,
+                        "entity_ok": entity_ok,
+                    }
                 )
 
         return premises[:MAX_PREMISES]
+
+    def _signal_note(self, by_source: Dict[str, Dict[str, float]]) -> str:
+        """Коротко объясняет, что дала модель и сколько источников согласны.
+
+        Без этого в интерфейсе оставалось «0.0%» и непонятно, что именно сработало.
+        """
+        if not by_source:
+            return ""
+
+        entries = list(by_source.values())
+        support = max(e["entail"] for e in entries)
+        contradict = max(e["contra"] for e in entries)
+        support_sources = sum(
+            1 for e in entries if e["entail"] >= MIN_CONFIDENCE
+        )
+        contra_sources = sum(
+            1 for e in entries if e["contra"] >= MIN_CONFIDENCE
+        )
+
+        return (
+            f"Сигнал модели: подтверждение {support:.2f} "
+            f"({support_sources} ист.), противоречие {contradict:.2f} "
+            f"({contra_sources} ист.); для вердикта нужно "
+            "минимум два независимых источника."
+        )
 
     def verify(
         self,
@@ -699,6 +773,7 @@ class NLIChecker:
                 "decision_source": "nli_unavailable",
             }
 
+        claim = _strip_markup(claim)
         premises = self._extract_premises(claim, fact_result)
 
         if not premises:
@@ -716,7 +791,7 @@ class NLIChecker:
 
         try:
             scores = self.model.predict(
-                [(p["text"], claim) for p in premises],
+                [(p.get("prompt", p["text"]), claim) for p in premises],
                 batch_size=1,
                 show_progress_bar=False,
             )
@@ -750,9 +825,25 @@ class NLIChecker:
                 {"contra": 0.0, "entail": 0.0, "strong_numeric": False},
             )
             coverage = self._shared_terms(claim, premise["text"]) / n_terms
-            if _numbers_conflict_strict(claim, premise["text"]):
+            entity_ok = premise.get("entity_ok", True)
+            if entity_ok and _numbers_conflict_strict(
+                claim, premise["text"]
+            ):
                 entry["strong_numeric"] = True
-            if _relation_conflict(claim, premise["text"]) or (
+
+            relation_conflict = _relation_conflict(
+                claim, premise["text"]
+            )
+            # Страница о другом человеке с другим годом не опровергает утверждение:
+            # «Ван Хун получила степень в 2019 году» не опровергается страницей
+            # Ван Мэнди, где стоит другой год. Остальные виды противоречий остаются.
+            if (
+                relation_conflict
+                and not entity_ok
+                and _numbers_conflict(claim, premise["text"])
+            ):
+                relation_conflict = False
+            if relation_conflict or (
                 NONNUM_CONTRA_COVERAGE_MIN
                 and coverage >= NONNUM_CONTRA_COVERAGE_MIN
             ):
@@ -827,7 +918,8 @@ class NLIChecker:
             "confidence": max(all_values),
             "reason": (
                 "FLUD не нашла подтверждения от двух независимых "
-                "источников ни в одну сторону."
+                "источников ни в одну сторону. "
+                + self._signal_note(by_source)
             ),
             "details": [],
             "raw_response": raw,
