@@ -1889,20 +1889,24 @@ def _has_contradiction_phrase(sentence_lower):
 
 
 def highlight_matched_words(sentence, claim_groups):
-    highlighted = sentence
+    """Подсвечивает слова утверждения в цитате через **жирный**.
 
+    Раньше замена шла по одному слову по уже изменённому тексту с count=1, и
+    повторное слово в предложении давало «****степень****». Теперь
+    разметка ставится за один проход по исходной строке.
+    """
     group_lemmas = set()
 
     for group in claim_groups:
         for item in group:
             group_lemmas.add(item)
 
-    for match in re.finditer(r"[а-яёa-z0-9.,%]+", sentence, flags=re.IGNORECASE):
+    def _wrap(match):
         raw = match.group()
-        word_clean = raw.strip(".,;:!?()\"'")
+        word_clean = raw.strip(".,;:!?()\"")
 
         if not word_clean:
-            continue
+            return raw
 
         if NUMBER_RE.match(word_clean):
             lem = word_clean.replace(",", ".")
@@ -1910,13 +1914,16 @@ def highlight_matched_words(sentence, claim_groups):
             lem = _lemma(word_clean)
 
         if lem in group_lemmas:
-            pattern = re.compile(
-                r"(?<![\w])" + re.escape(raw) + r"(?![\w])",
-                flags=re.IGNORECASE
-            )
-            highlighted = pattern.sub(f"**{raw}**", highlighted, count=1)
+            return raw.replace(word_clean, f"**{word_clean}**", 1)
 
-    return highlighted
+        return raw
+
+    return re.sub(
+        r"[а-яёa-z0-9.,%]+",
+        _wrap,
+        sentence,
+        flags=re.IGNORECASE,
+    )
 
 
 # ─────────────────────────────────────────────────────────────────────────────
