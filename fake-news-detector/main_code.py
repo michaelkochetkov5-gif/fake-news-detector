@@ -1888,6 +1888,17 @@ def _has_contradiction_phrase(sentence_lower):
     return None
 
 
+# Человекочитаемые подписи статусов для блока «Источники информации».
+# Раньше в шаблон подставлялся сам статус, и «связан с темой утверждения»
+# давало «источник связан с темой утверждения утверждению».
+_STATUS_TEXT = {
+    "подтверждает": "подтверждает утверждение",
+    "косвенно подтверждает": "косвенно подтверждает утверждение",
+    "противоречит": "противоречит утверждению",
+    "связан с темой утверждения": "связан с темой утверждения",
+}
+
+
 def highlight_matched_words(sentence, claim_groups):
     """Подсвечивает слова утверждения в цитате через **жирный**.
 
@@ -1901,29 +1912,67 @@ def highlight_matched_words(sentence, claim_groups):
         for item in group:
             group_lemmas.add(item)
 
-    def _wrap(match):
+    tokens = []
+
+    for match in re.finditer(
+        r"[а-яёa-z0-9.,%]+", sentence, flags=re.IGNORECASE
+    ):
         raw = match.group()
-        word_clean = raw.strip(".,;:!?()\"")
+        word_clean = raw.strip(".,;:!?()\"'")
 
         if not word_clean:
-            return raw
+            tokens.append((match.start(), match.end(), False))
+            continue
 
         if NUMBER_RE.match(word_clean):
             lem = word_clean.replace(",", ".")
         else:
             lem = _lemma(word_clean)
 
-        if lem in group_lemmas:
-            return raw.replace(word_clean, f"**{word_clean}**", 1)
+        tokens.append(
+            (match.start(), match.end(), lem in group_lemmas)
+        )
 
-        return raw
+    # Соседние подсвеченные слова склеиваем в одну жирную фразу: раньше
+    # «**Калифорнийский** **технологический** **институт**» при отрисовке
+    # терял пробелы между соседними <strong> («Калифорнийскийтехнологический»).
+    parts = []
+    pos = 0
+    index = 0
 
-    return re.sub(
-        r"[а-яёa-z0-9.,%]+",
-        _wrap,
-        sentence,
-        flags=re.IGNORECASE,
-    )
+    while index < len(tokens):
+        start, end, matched = tokens[index]
+
+        if not matched:
+            index += 1
+            continue
+
+        run_start, run_end = start, end
+        next_index = index + 1
+
+        while next_index < len(tokens) and tokens[next_index][2]:
+            gap = sentence[run_end:tokens[next_index][0]]
+            if gap.strip():
+                break
+            run_end = tokens[next_index][1]
+            next_index += 1
+
+        run_text = sentence[run_start:run_end]
+
+        # Точка/запятая в конце фразы не должна попадать внутрь **…**:
+        # «**институт.**» и «**институт,**» выглядели как ошибка разметки.
+        trimmed = run_text.rstrip(".,;:!?")
+
+        if trimmed:
+            parts.append(sentence[pos:run_start])
+            parts.append("**" + trimmed + "**")
+            pos = run_start + len(trimmed)
+
+        index = next_index
+
+    parts.append(sentence[pos:])
+
+    return "".join(parts)
 
 
 # ─────────────────────────────────────────────────────────────────────────────
@@ -2719,13 +2768,22 @@ class FactChecker:
             quotes = item["quotes"]
             quote_texts = []
 
-            for quote in quotes[:2]:
+            seen_quotes = set()
+
+            for quote in quotes:
                 sentence_for_output = quote.get(
                     "highlighted_sentence", quote["sentence"]
                 )
+                # Одна и та же цитата могла попасть в quotes дважды.
+                if sentence_for_output in seen_quotes:
+                    continue
+                seen_quotes.add(sentence_for_output)
+                if len(seen_quotes) > 2:
+                    break
                 quote_texts.append(
                     f"«{sentence_for_output}» "
-                    f"— источник {quote['status']} утверждению."
+                    f"— источник "
+                    f"{_STATUS_TEXT.get(quote['status'], quote['status'])}."
                 )
 
             has_confirmation = any(
