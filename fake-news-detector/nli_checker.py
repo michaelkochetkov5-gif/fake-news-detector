@@ -32,7 +32,7 @@ NLI_MODEL_NAME = "cross-encoder/nli-deberta-v3-base"
 
 # Версия логики входит в ключ кэша сайта: после изменения правил старые
 # сохранённые вердикты не должны переиспользоваться.
-LOGIC_VERSION = "v16-markup-entity"
+LOGIC_VERSION = "v18-entity-confidence"
 
 MIN_CONFIDENCE = 0.50
 FACT_MIN_CONFIDENCE = 0.60
@@ -40,8 +40,14 @@ FACT_FAKE_MIN_CONFIDENCE = 0.80
 FACT_SKIP_CONFIDENCE = 0.85
 MIN_SHARED_TERMS = 3
 ENTAIL_COVERAGE_MIN = 0.60
-NONNUM_CONTRA_COVERAGE_MIN = 1.0
+NONNUM_CONTRA_COVERAGE_MIN = 0.75
 MAX_PREMISES = 8
+
+# Покрытие терминов считается не от всех терминов утверждения, а от «ёмкости»
+# одной цитаты. У длинного утверждения (10+ терминов) одно предложение
+# физически не набирает 60%, поэтому раньше все посылки обнулялись и FLUD
+# показывала «0.0%» даже при сигнале модели 0.97/0.99.
+PREMISE_COVERAGE_CAP = 6
 
 SOURCE_MESSAGES = {
     "factchecker": (
@@ -65,6 +71,9 @@ SOURCE_MESSAGES = {
     ),
     "nli_uncertain": (
         "FLUD недостаточно уверена в вердикте."
+    ),
+    "nli_entity_mismatch": (
+        "Цитаты источников не про объект утверждения."
     ),
     "nli_unavailable": "FLUD недоступна.",
     "nli_error": (
@@ -733,7 +742,12 @@ class NLIChecker:
 
         return premises[:MAX_PREMISES]
 
-    def _signal_note(self, by_source: Dict[str, Dict[str, float]]) -> str:
+    def _signal_note(
+        self,
+        by_source: Dict[str, Dict[str, float]],
+        raw_support: float = 0.0,
+        raw_contra: float = 0.0,
+    ) -> str:
         """Коротко объясняет, что дала модель и сколько источников согласны.
 
         Без этого в интерфейсе оставалось «0.0%» и непонятно, что именно сработало.
@@ -751,12 +765,27 @@ class NLIChecker:
             1 for e in entries if e["contra"] >= MIN_CONFIDENCE
         )
 
-        return (
-            f"Сигнал модели: подтверждение {support:.2f} "
-            f"({support_sources} ист.), противоречие {contradict:.2f} "
-            f"({contra_sources} ист.); для вердикта нужно "
-            "минимум два независимых источника."
+        note = (
+            f"Сигнал модели: подтверждение {support:.2f}, "
+            f"противоречие {contradict:.2f}; источников с подтверждением: "
+            f"{support_sources}, с противоречием: {contra_sources}. "
+            "Для вердикта нужно минимум два независимых источника."
         )
+
+        # Сырой сигнал NLI до фильтров по покрытию и сущностям: без него
+        # интерфейс показывал «0.00», хотя модель давала 0.97/0.99.
+        if (
+            raw_support > support + 0.05
+            or raw_contra > contradict + 0.05
+        ):
+            note += (
+                f" Сырой сигнал модели до фильтров: подтверждение "
+                f"{raw_support:.2f}, противоречие {raw_contra:.2f} — "
+                "посылки не прошли проверку покрытия терминов "
+                "или объекта утверждения."
+            )
+
+        return note
 
     def verify(
         self,
@@ -818,13 +847,21 @@ class NLIChecker:
         raw = str(probabilities.tolist())
 
         n_terms = max(1, len(select_terms(claim_key_terms(claim))))
+        coverage_base = max(1, min(n_terms, PREMISE_COVERAGE_CAP))
+
+        # Максимумы вероятностей модели по всем посылкам, до фильтров.
+        raw_support = max(float(row[1]) for row in probabilities)
+        raw_contra = max(float(row[0]) for row in probabilities)
         by_source: Dict[str, Dict[str, float]] = {}
         for premise, row in zip(premises, probabilities):
             entry = by_source.setdefault(
                 premise["source"],
                 {"contra": 0.0, "entail": 0.0, "strong_numeric": False},
             )
-            coverage = self._shared_terms(claim, premise["text"]) / n_terms
+            coverage = (
+                self._shared_terms(claim, premise["text"])
+                / coverage_base
+            )
             entity_ok = premise.get("entity_ok", True)
             if entity_ok and _numbers_conflict_strict(
                 claim, premise["text"]
@@ -861,6 +898,29 @@ class NLIChecker:
              if e["contra"] >= MIN_CONFIDENCE),
             reverse=True,
         )
+
+        # Ни одна цитата не про объект утверждения: модель сравнивала
+        # утверждение с текстом о других людях и организациях. Это не «мало
+        # источников», а несовпадение объекта — сообщаем это прямо.
+        if not any(p.get("entity_ok", True) for p in premises):
+            # Вердикт остаётся НЕИЗВЕСТНО, но уверенность — не 0.0:
+            # в интерфейсе «Уверенность FLUD: 0.0%» при сыром сигнале модели
+            # 0.97 читалось как «модель ничего не поняла». Показываем тот же
+            # максимум вероятностей, что и в ветке nli_uncertain.
+            return {
+                "verdict": VERDICT_UNKNOWN,
+                "confidence": max(raw_support, raw_contra),
+                "reason": (
+                    "Ни одна цитата не упоминает объект утверждения: "
+                    "источники говорят о других людях или организациях. "
+                    + self._signal_note(
+                        by_source, raw_support, raw_contra
+                    )
+                ),
+                "details": [],
+                "raw_response": raw,
+                "decision_source": "nli_entity_mismatch",
+            }
 
         if len(supporting) >= 2 and len(supporting) > len(contradicting):
             return {
@@ -918,8 +978,10 @@ class NLIChecker:
             "confidence": max(all_values),
             "reason": (
                 "FLUD не нашла подтверждения от двух независимых "
-                "источников ни в одну сторону. "
-                + self._signal_note(by_source)
+                "источников ни в одну, ни в другую сторону. "
+                + self._signal_note(
+                    by_source, raw_support, raw_contra
+                )
             ),
             "details": [],
             "raw_response": raw,
