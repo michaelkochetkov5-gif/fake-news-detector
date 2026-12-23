@@ -1,4 +1,5 @@
 import streamlit as st
+import os
 import re
 import json
 import hashlib
@@ -28,18 +29,51 @@ CACHE_FILE = "cache.json"
 def load_cache():
     try:
         with open(CACHE_FILE, "r", encoding="utf-8") as file:
-            return json.load(file)
-    except (FileNotFoundError, json.JSONDecodeError):
+            data = json.load(file)
+    except (FileNotFoundError, json.JSONDecodeError, OSError):
         return {}
 
+    return data if isinstance(data, dict) else {}
+
+CACHE_MAX_ENTRIES = 300
+
+
 def save_cache(cache):
-    with open(CACHE_FILE, "w", encoding="utf-8") as file:
-        json.dump(cache, file, ensure_ascii=False, indent=2, default=str)
+    # Кэш растёт с каждой уникальной проверкой: храним только последние
+    # CACHE_MAX_ENTRIES записей (dict сохраняет порядок вставки).
+    if len(cache) > CACHE_MAX_ENTRIES:
+        for key in list(cache.keys())[: len(cache) - CACHE_MAX_ENTRIES]:
+            cache.pop(key, None)
+
+    tmp_file = CACHE_FILE + ".tmp"
+
+    try:
+        with open(tmp_file, "w", encoding="utf-8") as file:
+            json.dump(cache, file, ensure_ascii=False, indent=2, default=str)
+        os.replace(tmp_file, CACHE_FILE)
+    except OSError:
+        # Диск или права недоступны — работаем без кэша, но не падаем.
+        pass
+
 
 def get_cache_key(text):
     return hashlib.md5(
         (LOGIC_VERSION + "|" + text).encode("utf-8")
     ).hexdigest()
+
+
+def md_safe(text):
+    """Экранирует то, что Streamlit принял бы за разметку.
+
+    Главная проблема — «$»: Streamlit рисует «$…$» как формулу KaTeX,
+    и цитата вида «…$332 million… в 2020 году $400 million» превращается
+    в математический блок. Обратный слэш перед «$» отключает формулу.
+    """
+    if text is None:
+        return ""
+
+    return re.sub(r"(?<!\\)\$", r"\\$", str(text))
+
 
 # ===== FLUD: NLI + NUMERIC CHECKER =====
 @st.cache_resource
@@ -185,7 +219,10 @@ with st.sidebar:
 
             if st.button(
                 f"{verdict_icon} {short_text}",
-                key=f"history_{i}_{abs(hash(item['text'])) % 10000}",
+                key=(
+                    f"history_{i}_"
+                    f"{hashlib.md5(item['text'].encode('utf-8')).hexdigest()[:8]}"
+                ),
             ):
                 st.session_state[
                     "load_history"
@@ -468,7 +505,7 @@ if check_button or pending_example:
 
         reason = (fact_result.get("reason") or "").strip()
 
-        st.write(f"**Причина:** {reason}")
+        st.write(f"**Причина:** {md_safe(reason)}")
 
         # Пояснение источника вердикта дублировало «Причину» слово в слово
         # (decision_source="uncertain"), поэтому показываем его только если
@@ -482,7 +519,7 @@ if check_button or pending_example:
         ).strip()
 
         if source_note and source_note != reason:
-            st.caption(f"Источник вердикта: {source_note}")
+            st.caption(f"Источник вердикта: {md_safe(source_note)}")
 
         # ===== FLUD =====
         if flud_result is not None:
@@ -493,27 +530,42 @@ if check_button or pending_example:
                     f"**Вердикт FLUD:** "
                     f"{flud_result['verdict']}"
                 )
+                flud_confidence = float(
+                    flud_result.get("confidence") or 0.0
+                )
+
+                # 0.0 бывает, когда FLUD не получила ни одной посылки
+                # (nli_unavailable / nli_no_premise): процент читался бы
+                # как «модель ничего не поняла».
                 st.write(
                     f"**Уверенность FLUD:** "
-                    f"{round(flud_result['confidence'] * 100, 1)}%"
+                    + (
+                        f"{round(flud_confidence * 100, 1)}%"
+                        if flud_confidence > 0
+                        else "нет данных"
+                    )
                 )
                 st.write(
                     f"**Причина FLUD:** "
-                    f"{flud_result['reason']}"
-                )
-                st.write(
-                    f"**decision_source FLUD:** "
-                    f"`{flud_result.get('decision_source')}`"
+                    f"{md_safe(flud_result['reason'])}"
                 )
 
-                if flud_result.get(
-                    "raw_response"
-                ):
-                    st.code(
-                        flud_result[
-                            "raw_response"
-                        ]
+                # Служебные поля нужны только при отладке: decision_source и
+                # сырой массив вероятностей пользователю ничего не объясняют.
+                if os.environ.get("FND_DEBUG") == "1":
+                    st.write(
+                        f"**decision_source FLUD:** "
+                        f"`{flud_result.get('decision_source')}`"
                     )
+
+                    if flud_result.get(
+                        "raw_response"
+                    ):
+                        st.code(
+                            flud_result[
+                                "raw_response"
+                            ]
+                        )
 
         if flud_checker.load_error:
             with st.expander(
@@ -566,9 +618,9 @@ if check_button or pending_example:
             ):
                 st.markdown(
                     f"{i}. "
-                    f"[{item['link']}]"
-                    f"({item['link']}) "
-                    f"*( {item['reason']} )*"
+                    f"[{md_safe(item['link'])}]"
+                    f"(<{item['link']}>) "
+                    f"*( {md_safe(item['reason'])} )*"
                 )
 
             st.download_button(
@@ -595,20 +647,26 @@ if check_button or pending_example:
                         "✅"
                         if detail.get("result") is True
                         else "❌"
-                        if detail["result"] is False
+                        if detail.get("result") is False
                         else "⚠️"
+                    )
+
+                    # Пустой fact давал «⚠️ ** **» — пустую жирную строку.
+                    fact = (
+                        str(detail.get("fact") or "").strip()
+                        or "Без названия"
                     )
 
                     st.write(
                         f"{icon} "
-                        f"**{detail.get('fact', '')}**"
+                        f"**{md_safe(fact)}**"
                     )
                     st.write(
                         f"   *Источник:* "
-                        f"{detail.get('source', '')}"
+                        f"{md_safe(detail.get('source') or '—')}"
                     )
                     st.write(
-                        f"   *{detail.get('reason', '')}*"
+                        f"   *{md_safe(detail.get('reason') or '')}*"
                     )
 
                     links = detail.get(
@@ -624,9 +682,9 @@ if check_button or pending_example:
                         for link in links:
                             st.markdown(
                                 f"   - "
-                                f"[{link}]({link}) "
+                                f"[{md_safe(link)}](<{link}>) "
                                 f"*( "
-                                f"{detail.get('reason', '')} )*"
+                                f"{md_safe(detail.get('reason') or '')} )*"
                             )
 
                     st.divider()
